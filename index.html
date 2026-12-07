@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kamera pengaduk</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif;line-height:1.4}
+body{max-width:520px;margin:0 auto;padding:12px}
+h1{font-size:1.2rem;margin:0 0 8px}
+.v{position:relative}
+video{width:100%;display:block;border-radius:8px;background:#000}
+.box{position:absolute;border:2px solid #3c3;box-sizing:border-box}
+#roi{left:35%;top:35%;width:30%;height:30%}
+#ref{left:3%;top:3%;width:12%;height:12%;border-color:#fff}
+button{padding:10px 12px;margin:4px 4px 4px 0;font-size:15px}
+.bar{height:14px;background:#8884;border-radius:7px;overflow:hidden}
+#fill{height:100%;width:0;background:#d9a400}
+#sw{display:inline-block;width:26px;height:26px;border-radius:6px;vertical-align:middle;border:1px solid #888}
+pre{white-space:pre-wrap;font-size:.9rem}
+</style>
+</head>
+<body>
+<h1>Kecepatan pengaduk dari warna adonan</h1>
+<div class="v"><video id="vid" playsinline muted autoplay></video><div class="box" id="roi"></div><div class="box" id="ref"></div></div>
+<p><button id="bCam">1. Mulai kamera</button><button id="bBle">2. Hubungkan BLE</button></p>
+<p><button id="bA">Rekam warna awal</button><button id="bB">Rekam warna akhir</button><button id="bR">Reset progres</button></p>
+<p><label><input type="checkbox" id="cRef"> Pakai kertas putih di kotak kecil (kiri atas) sebagai acuan</label><br>
+<label><input type="checkbox" id="cUp" checked> Progres hanya boleh naik</label></p>
+<p><button id="bSend">3. Kirim kecepatan ke alat: mati</button></p>
+<p><span id="sw"></span> <span id="info"></span></p>
+<div class="bar"><div id="fill"></div></div>
+<pre id="log">Tekan "Mulai kamera" lalu "Hubungkan BLE".</pre>
+<script>
+const SVC='6e400001-b5a3-f393-e0a9-e50e24dcca9e', CHR='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const PWM_MIN=70, PWM_MAX=190; // Hanya untuk tampilan; PWM asli dihitung ESP32 dari persen.
+const MIN_JARAK=8;             // Jarak minimum warna awal ke akhir (satuan Lab).
+const $=id=>document.getElementById(id);
+const vid=$('vid'), cv=document.createElement('canvas'), ctx=cv.getContext('2d',{willReadFrequently:true});
+cv.width=cv.height=48;
+let chr=null, sending=false, busy=false, lab=null, labA=null, labB=null, prog=0;
+const say=t=>{$('log').textContent=t};
+const label=()=>{$('bSend').textContent='3. Kirim kecepatan ke alat: '+(sending?'hidup':'mati')};
+
+// Rata-rata RGB pada kotak (x,y,w,h berupa pecahan dari frame).
+function avg(x,y,w,h){
+  const W=vid.videoWidth,H=vid.videoHeight;
+  ctx.drawImage(vid,x*W,y*H,w*W,h*H,0,0,48,48);
+  const d=ctx.getImageData(0,0,48,48).data;let r=0,g=0,b=0;const n=d.length/4;
+  for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2]}
+  return [r/n,g/n,b/n];
+}
+// sRGB ke Lab (L = kecerahan, a = hijau-merah, b = biru-kuning).
+function toLab([r,g,b]){
+  const f=c=>{c/=255;return c<=.04045?c/12.92:Math.pow((c+.055)/1.055,2.4)};
+  const R=f(r),G=f(g),B=f(b);
+  const X=(.4124*R+.3576*G+.1805*B)/.95047,Y=.2126*R+.7152*G+.0722*B,Z=(.0193*R+.1192*G+.9505*B)/1.08883;
+  const h=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+  const fx=h(X),fy=h(Y),fz=h(Z);
+  return [116*fy-16,500*(fx-fy),200*(fy-fz)];
+}
+// Kirim teks ke ESP32. Jika masih sibuk, lewati (data berikutnya datang 250 ms lagi).
+async function send(t){
+  if(!chr||busy)return;busy=true;
+  try{const d=new TextEncoder().encode(t);
+    if(chr.writeValueWithoutResponse)await chr.writeValueWithoutResponse(d);else await chr.writeValue(d);
+  }catch(e){say('Gagal kirim: '+e.message)}
+  busy=false;
+}
+// Dihitung 4 kali per detik.
+setInterval(()=>{
+  if(!vid.videoWidth)return;
+  let c=avg(.35,.35,.3,.3);
+  if($('cRef').checked){const ref=avg(.03,.03,.12,.12);c=c.map((v,i)=>Math.min(255,v*255/Math.max(ref[i],1)))}
+  const L=toLab(c);
+  lab=lab?lab.map((v,i)=>v*.7+L[i]*.3):L; // Penghalusan.
+  $('sw').style.background='rgb('+c.map(Math.round)+')';
+
+  const siap=labA&&labB;
+  if(siap){
+    const d=labB.map((v,i)=>v-labA[i]),n=d.reduce((s,v)=>s+v*v,0)||1;
+    // Proyeksi warna sekarang ke garis warna awal -> warna akhir (0 = awal, 1 = akhir).
+    let p=lab.reduce((s,v,i)=>s+(v-labA[i])*d[i],0)/n;
+    p=Math.max(0,Math.min(1,p));
+    if($('cUp').checked)p=Math.max(p,prog);
+    prog=p;
+  }
+  const persen=Math.round(prog*100);
+  const pwm=Math.round(PWM_MIN+prog*(PWM_MAX-PWM_MIN));
+  $('fill').style.width=persen+'%';
+  let jarak='';
+  if(siap){
+    const j=Math.hypot(...labB.map((v,i)=>v-labA[i]));
+    if(j<MIN_JARAK)jarak=' | PERINGATAN: warna awal dan akhir terlalu mirip ('+j.toFixed(1)+')';
+  }
+  $('info').textContent='L='+lab[0].toFixed(1)+' a='+lab[1].toFixed(1)+' b='+lab[2].toFixed(1)+' | progres '+persen+'% | PWM '+pwm+jarak;
+
+  // Kirim persen ke ESP32 tiap 250 ms (juga berfungsi sebagai tanda "kamera masih hidup").
+  if(sending&&siap)send('C,'+persen);
+},250);
+
+$('bCam').onclick=async()=>{
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+    vid.srcObject=stream;
+    await vid.play();
+    // Kunci eksposur dan white balance agar warna tidak berubah sendiri (jika HP mendukung).
+    try{
+      const tr=stream.getVideoTracks()[0],cap=tr.getCapabilities?tr.getCapabilities():{},adv={};
+      if(cap.exposureMode&&cap.exposureMode.includes('manual'))adv.exposureMode='manual';
+      if(cap.whiteBalanceMode&&cap.whiteBalanceMode.includes('manual'))adv.whiteBalanceMode='manual';
+      if(Object.keys(adv).length)await tr.applyConstraints({advanced:[adv]});
+    }catch(e){}
+    try{await navigator.wakeLock.request('screen')}catch(e){}
+    say('Kamera aktif. Arahkan kotak hijau ke adonan.');
+  }catch(e){say('Kamera gagal: '+e.message)}
+};
+$('bBle').onclick=async()=>{
+  try{
+    const dev=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}]});
+    dev.addEventListener('gattserverdisconnected',()=>{chr=null;sending=false;label();say('BLE terputus. Motor berhenti sendiri.')});
+    const srv=await dev.gatt.connect(),svc=await srv.getPrimaryService(SVC);
+    chr=await svc.getCharacteristic(CHR);
+    say('BLE tersambung.');
+  }catch(e){say('BLE gagal: '+e.message)}
+};
+$('bA').onclick=()=>{if(lab){labA=[...lab];prog=0;say('Warna awal direkam.')}};
+$('bB').onclick=()=>{if(lab){labB=[...lab];say('Warna akhir direkam.')}};
+$('bR').onclick=()=>{prog=0};
+$('bSend').onclick=async()=>{
+  if(!chr){say('Hubungkan BLE dulu.');return}
+  if(!labA||!labB){say('Rekam warna awal dan akhir dulu.');return}
+  sending=!sending;label();
+  if(!sending){busy=false;await send('STOP')}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&sending){busy=false;send('STOP')}});
+</script>
+</body>
+</html>
